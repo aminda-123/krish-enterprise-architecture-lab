@@ -39,14 +39,13 @@ export function validate(input: PlaceOrderInput) {
 }
 
 /**
- * STAGE 3: event-driven.
+ * STAGE 4: transactional outbox.
  *
- * Save the order as PENDING, publish OrderPlaced,
- * then process the inventory result asynchronously.
+ * Save the order and outbox event together
+ * within a single PostgreSQL transaction.
  *
- * KNOWN BUG (on purpose): saving to Postgres and
- * publishing to Kafka are two separate writes.
- * Stage 4 fixes this with the outbox pattern.
+ * OutboxRelay publishes pending events to Kafka
+ * every 500 milliseconds.
  */
 @Injectable()
 export class OrdersService implements OnApplicationBootstrap {
@@ -79,18 +78,6 @@ export class OrdersService implements OnApplicationBootstrap {
       (product.priceUsd * quantity * fx.rate).toFixed(2)
     );
 
-    // Write 1: the database
-    const [order, dbMs] = await timed(() =>
-      this.db
-        .query(
-          `INSERT INTO orders (id, sku, quantity, currency, unit_price_usd, fx_rate, total, status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,'PENDING') RETURNING *`,
-          [id, sku, quantity, currency, product.priceUsd, fx.rate, total],
-        )
-        .then((r) => r.rows[0]),
-    );
-
-    // Write 2: Kafka
     const event: OrderPlaced = {
       eventId: randomUUID(),
       type: 'OrderPlaced',
@@ -100,14 +87,32 @@ export class OrdersService implements OnApplicationBootstrap {
       quantity,
     };
 
-    const [, publishMs] = await timed(() =>
-      this.kafka.publish([
-        {
-          topic: TOPICS.ordersPlaced,
-          key: id,
-          value: event,
-        },
-      ]),
+    // One local transaction instead of two separate writes.
+    const [order, dbMs] = await timed(() =>
+      this.db.transaction(async (tx) => {
+
+        const { rows } = await tx.query(
+          `INSERT INTO orders
+          (id, sku, quantity, currency, unit_price_usd, fx_rate, total, status)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,'PENDING')
+          RETURNING *`,
+          [id, sku, quantity, currency, product.priceUsd, fx.rate, total],
+        );
+
+        await tx.query(
+          `INSERT INTO outbox
+          (id, topic, msg_key, payload)
+          VALUES ($1, $2, $3, $4)`,
+          [
+            event.eventId,
+            TOPICS.ordersPlaced,
+            id,
+            JSON.stringify(event),
+          ],
+        );
+
+        return rows[0];
+      }),
     );
 
     return {
@@ -120,21 +125,21 @@ export class OrdersService implements OnApplicationBootstrap {
       timings: {
         fxMs,
         dbMs,
-        publishMs,
         totalMs: Math.round(performance.now() - started),
       },
       next: `GET /orders/${id}`,
     };
   }
 
-  // Process inventory results
+  // Process inventory results safely.
   private async onInventoryResult(event: InventoryResult) {
     const status = event.type === 'StockReserved'
       ? 'CONFIRMED'
       : 'REJECTED';
 
     const { rowCount } = await this.db.query(
-      `UPDATE orders SET status = $2, reason = $3, updated_at = now()
+      `UPDATE orders
+       SET status = $2, reason = $3, updated_at = now()
        WHERE id = $1 AND status = 'PENDING'`,
       [event.orderId, status, event.reason ?? null],
     );
